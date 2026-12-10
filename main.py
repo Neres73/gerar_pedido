@@ -743,20 +743,37 @@ def ratear_ate(itens, alvo):
     return dif
 
 
-def total_geral_da_nota(texto):
-    """'VALOR TOTAL DA NOTA' da DANFE (mesma regra do total dos produtos: rótulo e valor sozinhos)."""
-    m = re.search(r"^[ \t]*VALOR TOTAL DA NOTA[ \t]*(?:\n[ \t]*)?([\d.]+,\d{2})[ \t]*$",
+def _valor_do_rotulo(texto, rotulo):
+    """Valor de um campo da DANFE ('VALOR TOTAL DOS PRODUTOS', 'VALOR TOTAL DA NOTA'...)."""
+    # só quando o rótulo está sozinho na linha e o valor vem sozinho (na mesma linha ou na seguinte);
+    # em layouts com vários rótulos numa linha e vários valores na outra, não dá para saber qual é - pula
+    m = re.search(rf"^[ \t]*{rotulo}[ \t]*(?:\n[ \t]*)?([\d.]+,\d{{2}})[ \t]*$",
                   texto.replace("\r", ""), re.I | re.M)
-    return num_br(m.group(1)) if m else None
+    if m:
+        return num_br(m.group(1))
+    # texto montado do OCR: rótulos numa linha e valores na de baixo, colunas separadas por 3+ espaços;
+    # só vale quando a quantidade de rótulos e de valores é a mesma (aí a posição diz qual é qual)
+    linhas = texto.replace("\r", "").split("\n")
+    for i, ln in enumerate(linhas[:-1]):
+        rotulos = [r.strip().upper() for r in re.split(r"\s{3,}", ln.strip())]
+        if rotulo not in rotulos:
+            continue
+        valores = re.split(r"\s{3,}", linhas[i + 1].strip())
+        if len(valores) == len(rotulos):
+            v = num_ocr(valores[rotulos.index(rotulo)])
+            if v is not None:
+                return v
+    return None
+
+
+def total_geral_da_nota(texto):
+    """'VALOR TOTAL DA NOTA' da DANFE (produtos + ST + frete + IPI + outros - desconto)."""
+    return _valor_do_rotulo(texto, "VALOR TOTAL DA NOTA")
 
 
 def total_produtos_da_nota(texto):
     """'VALOR TOTAL DOS PRODUTOS' da DANFE (para conferir a soma dos itens lidos)."""
-    # só quando o rótulo está sozinho na linha e o valor vem sozinho (na mesma linha ou na seguinte);
-    # em layouts com vários rótulos numa linha e vários valores na outra, não dá para saber qual é - pula
-    m = re.search(r"^[ \t]*VALOR TOTAL DOS PRODUTOS[ \t]*(?:\n[ \t]*)?([\d.]+,\d{2})[ \t]*$",
-                  texto.replace("\r", ""), re.I | re.M)
-    return num_br(m.group(1)) if m else None
+    return _valor_do_rotulo(texto, "VALOR TOTAL DOS PRODUTOS")
 
 
 def ler_area_transferencia():
@@ -964,6 +981,36 @@ PACOTES_OCR_WINDOWS = ("winrt-runtime winrt-Windows.Foundation winrt-Windows.Fou
                        "winrt-Windows.Storage winrt-Windows.Storage.Streams")
 
 
+def juntar_em_linhas(palavras):
+    """
+    Palavras do OCR [(x, y, largura, altura, texto)] -> uma linha de texto por linha da página, da esquerda
+    para a direita. O OCR do Windows devolve as colunas de uma tabela como "linhas" separadas; montando pela
+    altura de cada palavra, cada item da nota volta a ficar numa linha só (código, descrição, NCM... total).
+    """
+    palavras = sorted((p for p in palavras if str(p[4]).strip()), key=lambda p: (p[1] + p[3] / 2, p[0]))
+    linhas = []
+    for p in palavras:
+        meio = p[1] + p[3] / 2
+        for ln in reversed(linhas[-6:]):
+            if abs(ln["meio"] - meio) <= max(ln["alt"], p[3]) * 0.55:
+                ln["ps"].append(p)
+                ln["meio"] = (ln["meio"] * (len(ln["ps"]) - 1) + meio) / len(ln["ps"])
+                ln["alt"] = max(ln["alt"], p[3])
+                break
+        else:
+            linhas.append({"meio": meio, "alt": p[3], "ps": [p]})
+    saida = []
+    for ln in sorted(linhas, key=lambda l: l["meio"]):
+        texto, fim = "", None
+        for p in sorted(ln["ps"], key=lambda p: p[0]):
+            if fim is not None:
+                texto += "   " if p[0] - fim > p[3] * 1.2 else " "
+            texto += str(p[4])
+            fim = p[0] + p[2]
+        saida.append(texto)
+    return "\n".join(saida)
+
+
 def _ocr_windows(imagens):
     """OCR do próprio Windows (Windows.Media.Ocr) - roda no computador, nada é enviado para fora."""
     import asyncio
@@ -997,7 +1044,12 @@ def _ocr_windows(imagens):
         decod = await BitmapDecoder.create_async(fluxo)
         bmp = await decod.get_software_bitmap_async()
         res = await motor.recognize_async(bmp)
-        return "\n".join(linha.text for linha in res.lines)
+        palavras = []
+        for linha in res.lines:
+            for w in linha.words:
+                r = w.bounding_rect
+                palavras.append((r.x, r.y, r.width, r.height, w.text))
+        return juntar_em_linhas(palavras) if palavras else "\n".join(linha.text for linha in res.lines)
 
     textos = []
     with tempfile.TemporaryDirectory() as pasta:
@@ -1191,6 +1243,68 @@ def obter_nota():
     return "texto", bruto
 
 
+NUM_OCR = r"\d{1,3}(?:[.,]\d{3})*[.,]\d{2,4}"      # o OCR às vezes lê a vírgula decimal como ponto
+
+
+def num_ocr(s):
+    """'6.0000' / '6,0000' / '1.289,52' / '2.968.50' -> número (o último separador é o decimal)."""
+    t = re.sub(r"[^\d.,]", "", s or "")
+    m = re.fullmatch(r"([\d.,]*?)[.,](\d{2,4})", t)
+    if not m:
+        return None
+    inteiro = re.sub(r"[.,]", "", m.group(1)) or "0"
+    return float(f"{inteiro}.{m.group(2)}")
+
+
+# Linha de item lida por OCR: as linhas da grade da tabela viram | / [ ] ( ) e às vezes a unidade some
+ITEM_OCR = re.compile(
+    rf"^(?P<cod>\d{{4,10}})\s+(?P<desc>[A-Za-zÀ-ú].*?)\s+(?P<ncm>\d{{8}})\s*/?\s*(?P<cst>\d{{3}})\s+"
+    rf"[1lI]?(?P<cfop>[1-7]\d{{3}})\s+(?:(?P<un>[A-Z]{{1,4}})\s+)?"
+    rf"(?P<qtd>{NUM_OCR})\s+(?P<unit>{NUM_OCR})\s+(?P<total>\d{{1,3}}(?:[.,]\d{{3}})*(?:[.,]\d{{1,4}})?)(?![\d,])")
+
+
+def _total_ocr(bruto, qtd, unit):
+    """O OCR do Windows às vezes corta o último dígito do V.TOTAL ('1.845,1' em vez de 1.845,12, '77' em vez de 77,60).
+    Quantidade e unitário (4 casas) saem bem lidos, então o total certo é qtd × unitário quando o número lido
+    é esse mesmo valor com casas a menos. Devolve (total, confere)."""
+    m = re.fullmatch(r"([\d.,]*?)(?:[.,](\d{1,4}))?", bruto)
+    casas = len(m.group(2) or "") if m else 0
+    lido = num_ocr(bruto) if casas >= 2 else float((re.sub(r"[.,]", "", m.group(1)) or "0") + (f".{m.group(2)}" if casas else ""))
+    if not (qtd and unit):
+        return lido, True
+    calc = round(qtd * unit, 2)
+    if abs(calc - lido) <= max(0.05, calc * 0.001):
+        return (lido if casas >= 2 else calc), True
+    if casas < 2 and 0 <= calc - lido < 10 ** -casas:       # mesmo número, só com dígitos cortados
+        return calc, True
+    inteiro = float(re.sub(r"[.,]", "", bruto) or "0")       # '1.845' pode ser 1.845,xx com os centavos cortados
+    if casas == 3 and 0 <= calc - inteiro < 1:
+        return calc, True
+    return (lido if casas >= 2 else calc), False
+
+
+def ler_itens_ocr(texto):
+    """Itens de uma DANFE lida por OCR (uma linha por item, montada por juntar_em_linhas)."""
+    itens, suspeitos = [], []
+    for bruta in texto.replace("\r", "").split("\n"):
+        linha = re.sub(r"[|\[\]{}()!»«“”\"]", " ", bruta)
+        linha = re.sub(r"\s+", " ", linha).strip(" -_.:;'")
+        linha = re.sub(r"(?<=\d) (?=[.,]\d)", "", linha)         # '1 ,0000' -> '1,0000'
+        m = ITEM_OCR.match(linha)
+        if not m:
+            if re.match(r"^\d{5,10}\s+[A-Za-zÀ-ú]{2,}.*\d{8}", linha):
+                suspeitos.append(linha)
+            continue
+        qtd, unit = num_ocr(m["qtd"]), num_ocr(m["unit"])
+        total, confere = _total_ocr(m["total"], qtd, unit)
+        if qtd and total and not confere:
+            suspeitos.append(f"{linha}   (qtd × unitário não bate com o total: conferir)")
+            unit = round(total / qtd, 4)                 # o total da linha é o número mais confiável
+        itens.append({"cod": m["cod"], "desc": m["desc"].strip(" -"), "un": m["un"] or "UN",
+                      "qtd": qtd, "unit": unit, "total": total})
+    return itens, suspeitos
+
+
 def ler_itens_nota(texto):
     texto = texto.replace("\r", "")
     itens = []
@@ -1209,6 +1323,16 @@ def ler_itens_nota(texto):
     area = texto[spans[0][0]:spans[-1][1]] if spans else ""
     suspeitos = [m.group(0).replace("\n", " ").strip() for m in re.finditer(r"(?m)^(\d{4,10})[ \t]*\n?[ \t]*[A-Z][^\n]{5,}", area)
                  if m.group(1) not in lidos]
+    # Texto de PDF/OCR: a leitura "certinha" pode pegar só as linhas que saíram limpas (ex.: 1 de 22).
+    # Lê também do jeito tolerante e fica com a leitura que fecha com o total dos produtos da nota
+    # (ou, sem total, a que achou mais itens).
+    alt, alt_susp = ler_itens_ocr(texto)
+    if alt and len(alt) > len(itens):
+        total = total_produtos_da_nota(texto)
+        soma = round(sum(i["total"] for i in itens), 2)
+        soma_alt = round(sum(i["total"] for i in alt), 2)
+        if total is None or abs(soma_alt - total) <= abs(soma - total):
+            return alt, alt_susp
     return itens, suspeitos
 
 
@@ -2285,6 +2409,23 @@ JS_RESULTADOS_NA_TELA = r"""() => {
 }"""
 
 
+JS_OPCAO_EXATA = r"""([fonte, flags]) => {
+    // índice (entre TODOS os '.chosen-results li') da opção selecionável, visível, que casa com o padrão
+    const re = new RegExp(fonte, flags);
+    const lis = [...document.querySelectorAll('.chosen-results li')];
+    for (let i = 0; i < lis.length; i++) {
+        const li = lis[i];
+        if (!li.classList.contains('active-result')) continue;          // cabeçalho de grupo não serve
+        const r = li.getBoundingClientRect();
+        if (r.width < 2 || r.height < 2) continue;
+        const el = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+        if (!(el && (el === li || li.contains(el)))) continue;
+        if (re.test(li.innerText.trim().replace(/\s+/g, ' '))) return i;
+    }
+    return -1;
+}"""
+
+
 def _resultados_na_tela(page):
     try:
         return page.evaluate(JS_RESULTADOS_NA_TELA)
@@ -2372,6 +2513,17 @@ def pesquisar_e_enter(page, caixa, texto):
         if any(padrao.search(t) for t in _resultados_na_tela(page)):
             break
         page.wait_for_timeout(500)
+    # clica direto na opção EXATA (ex.: "1974 LOJA ... (1974)", e não "0331 ... ALIADOS CD 1974 (0331)",
+    # que aparece antes na lista porque o nome tem 1974): contar setas falhava quando a lista tinha
+    # cabeçalhos de grupo ou ainda estava chegando do servidor
+    i = page.evaluate(JS_OPCAO_EXATA, [padrao.pattern, "i" if padrao.flags & re.I else ""])
+    if i is not None and i >= 0:
+        try:
+            page.locator(".chosen-results li").nth(i).click(timeout=5000)
+            page.wait_for_timeout(1200)
+            return
+        except Exception:
+            pass
     # o Enter pega a opção destacada (a 1ª); se a exata não for a 1ª (ex.: 12416 antes de 2416),
     # desce com a seta até ela
     textos = [t for t in _resultados_na_tela(page) if t]
@@ -2395,8 +2547,13 @@ def selecionar_empresa_cc(page, cc):
         raise RuntimeError(f"pesquisei {COD_EMPRESA} e dei Enter, mas não selecionou "
                            + _diagnostico_cc(page, caixa, f"depois do Enter no {COD_EMPRESA}"))
 
-    pesquisar_e_enter(page, caixa, cc)                     # 2) centro de custo da loja + Enter
-    escolhido = texto_caixa()
+    for tentativa in range(3):                             # 2) centro de custo da loja
+        pesquisar_e_enter(page, caixa, cc)
+        escolhido = texto_caixa()
+        if padrao_codigo(cc).search(escolhido):
+            break
+        if tentativa < 2:
+            print(f"  ↻ o centro de custo ficou com \"{escolhido[-45:]}\" - escolhendo {cc} de novo...")
     if not padrao_codigo(cc).search(escolhido):
         raise RuntimeError(f"a caixa de centro de custo ficou com \"{escolhido[:60]}\" (esperado {cc}) "
                            + _diagnostico_cc(page, caixa, "depois do Enter no CC"))
@@ -2544,7 +2701,11 @@ def _paginas_disponiveis(page):
     for a in page.locator(f"{SEL_PAGINAS_LINHAS} >> visible=true").all():
         try:
             info = (a.get_attribute("href") or "") + " " + (a.get_attribute("data-params") or "")
-            m = re.search(r"page=(\d+)", info)
+            # "Por página 15 | 45 | 90" usa o mesmo tipo de link (data_table_per_page=45): não é página, e
+            # clicar nele redesenha a lista inteira bem na hora de clicar na lupa
+            if re.search(r"per_page", info, re.I):
+                continue
+            m = re.search(r"(?<![A-Za-z_])page=(\d+)", info)
             n = int(m.group(1)) if m else (int(a.inner_text().strip()) if a.inner_text().strip().isdigit() else None)
         except Exception:
             n = None
@@ -2578,6 +2739,29 @@ def _pagina_atual_e_ultima(page):
     return atual, max(set(links) | {atual})
 
 
+def _esperar_plu_na_lista(page, procurar, segundos=8):
+    for _ in range(int(segundos * 2)):
+        page.wait_for_timeout(500)
+        achada = procurar()
+        if achada:
+            return achada
+    recarregar = page.locator('a[href*="search_requisition_line_table"][href*="reload=1"] >> visible=true')
+    if recarregar.count():
+        print("  (a lista de linhas não atualizou sozinha - recarregando a lista)")
+        antes = _texto_das_linhas(page)
+        recarregar.first.click()
+        for _ in range(20):
+            page.wait_for_timeout(500)
+            if _texto_das_linhas(page) != antes:
+                break
+        for _ in range(10):
+            achada = procurar()
+            if achada:
+                return achada
+            page.wait_for_timeout(500)
+    return None
+
+
 def localizar_lupa_da_linha(page, plu, ultima_ocorrencia=False):
     """Acha a lupa 'Escolher uma conta' da linha do PLU, passando pelas páginas da lista de linhas
     (a partir de umas 5 linhas o Coupa cria uma 2ª página). Começa pela ÚLTIMA página, que é onde a
@@ -2608,6 +2792,11 @@ def localizar_lupa_da_linha(page, plu, ultima_ocorrencia=False):
                 visitadas.add(ultima)
 
     achada = procurar()
+    if achada:
+        return achada
+    # logo depois de salvar, a lista ainda está recarregando (sem a linha nova): espera ela aparecer
+    # e, se não vier, usa o botão de recarregar a lista
+    achada = _esperar_plu_na_lista(page, procurar)
     if achada:
         return achada
     for _ in range(20):
@@ -2694,8 +2883,18 @@ def ajustar_conta_da_linha(page, item):
     lupa.scroll_into_view_if_needed()                # rola até ela aparecer
     lupa.wait_for(state="visible", timeout=TIMEOUT)
     lupa.click()
-    page.wait_for_timeout(1500)
+    # espera a janela da conta abrir. Sem ela, NÃO segue: as caixas da página são as do CABEÇALHO
+    # (Tipo de Requisição etc.) e a macro acabaria mexendo nelas e clicando em "Salvar" da requisição
+    for _ in range(20):
+        page.wait_for_timeout(500)
+        if page.evaluate(JS_JANELA) >= 0:
+            break
+    else:
+        raise RuntimeError("cliquei na lupa da conta, mas a janela da conta não abriu")
+    page.wait_for_timeout(800)
     janela = _janela_conta(page)
+    if janela is page:
+        raise RuntimeError("a janela da conta fechou antes de eu conseguir mexer nela")
 
     todas = janela.locator(".chosen-container")
     caixas = [todas.nth(i) for i in range(todas.count())]
@@ -2769,12 +2968,31 @@ def ajustar_conta_da_linha(page, item):
         page.wait_for_timeout(1500)
 
 
+def _fechar_janela_conta(page):
+    """Fecha a janela da conta, se estiver aberta (Esc). Nunca clica em nada fora dela."""
+    try:
+        if page.evaluate(JS_JANELA) >= 0:
+            page.keyboard.press("Escape")
+        page.wait_for_timeout(1500)
+    except Exception:
+        page.wait_for_timeout(1500)
+
+
 def ajustar_conta_seguro(page, item):
     """Tenta ajustar a conta; se não conseguir, salva diagnóstico e deixa você terminar à mão
     (a linha já está salva - não pode ser refeita)."""
     try:
         ponto_de_pausa(page, "antes da conta")
-        ajustar_conta_da_linha(page, item)
+        try:
+            ajustar_conta_da_linha(page, item)
+        except Exception as e:
+            t = str(e).lower()
+            if conexao_caiu(e) or not any(x in t for x in ("not attached", "detached", "janela da conta",
+                                                           "timeout")):
+                raise
+            print("  ↻ o Coupa se redesenhou durante o ajuste da conta - tentando de novo...")
+            _fechar_janela_conta(page)
+            ajustar_conta_da_linha(page, item)
         print(f"  ✔ conta ajustada: {item.get('conta_valor') or item['cc']} · {item.get('conta_tipo', TIPO_CONTA)}")
         return True
     except ParadaSolicitada:
@@ -3360,6 +3578,10 @@ def abrir_navegador(p):
     """Abre o Edge com o perfil da macro numa aba NOVA e vai para o Coupa.
     Depois de uma execução que caiu, o Edge pode abrir restaurando abas e fechar a primeira -
     por isso não usa a aba que já vem aberta e tenta de novo se ela fechar."""
+    import trava_coupa
+    outro = trava_coupa.quem_esta_usando("Geração de Pedidos")
+    if outro:
+        raise SystemExit("\n✖ " + trava_coupa.aviso(outro))
     try:
         ctx = p.chromium.launch_persistent_context(
             PERFIL_EDGE, channel="msedge", headless=False,
@@ -3371,6 +3593,7 @@ def abrir_navegador(p):
             "  Provavelmente ficou um Edge aberto da execução anterior usando esse perfil.\n"
             "  Feche as janelas do Edge abertas pela macro (ou finalize 'Microsoft Edge' no Gerenciador\n"
             "  de Tarefas) e rode de novo.")
+    trava_coupa.pegar("Geração de Pedidos", PERFIL_EDGE)    # o Correção confere antes de abrir o Coupa dele
     vigiar_avisos(ctx)
     for tentativa in range(3):
         try:

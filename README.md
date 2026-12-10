@@ -1,8 +1,24 @@
 # Coupa — Geração de Requisições a partir da Nota Fiscal
 
-Script em Python + Playwright que lança requisições de compra no Coupa a partir da nota fiscal do fornecedor (XML, PDF ou até foto) ou de uma planilha. Ele escolhe o código de item (PLU) de cada linha, confere no Coupa se o código pode ser usado, preenche a requisição inteira e, no fim, confere o que foi lançado contra a nota.
+Aplicativo (interface em CustomTkinter) e script em Python + Playwright que lança requisições de compra no Coupa a partir da nota fiscal do fornecedor (XML, PDF ou até foto) ou de uma planilha. Ele escolhe o código de item (PLU) de cada linha, confere no Coupa se o código pode ser usado, preenche a requisição inteira e, no fim, confere o que foi lançado contra a nota.
 
-Uso no meu trabalho, no back-office de Manutenção. Nas minhas medições, o lançamento manual leva 3 vezes o tempo do script.
+Uso no meu trabalho, no back-office de Manutenção, e a equipe usa pelo aplicativo. Nas minhas medições, o lançamento manual leva 3 vezes o tempo da automação.
+
+---
+
+## Aplicativo
+
+O `app_pedidos.py` é a tela para a equipe. Ele usa o `main.py` como motor: as perguntas que o script fazia no terminal viram janelas.
+
+- **Dois passos e um botão**: escolher a entrada (nota em XML/PDF, texto colado da nota ou planilha) e o perfil do cabeçalho; depois "Lançar requisição"
+- **Andamento em linguagem simples**: etapa atual, requisição, relógio e contadores, com os detalhes técnicos escondidos num painel
+- **Janelas no lugar do terminal** (escolha de PLU, confirmações)
+- **O Edge fica aberto e logado** de uma nota para a outra (o Coupa roda numa thread só, viva enquanto o aplicativo está aberto)
+- **Requisição que não terminou** aparece no topo, para continuar de onde parou
+- **Outras opções**: abrir a planilha da macro, os relatórios (uma pasta por requisição) e os logs
+- **Trava do Coupa** (`trava_coupa.py`): outro aplicativo da equipe também usa o Coupa com o mesmo usuário; abertos juntos, um derrubava a sessão do outro. Quem abre o Coupa grava quem é, e o outro avisa em vez de brigar
+- **Leitores por linha de comando** (`ler_nfe_cli.py`, `ler_nfse_cli.py`): o mesmo leitor de nota usado por outro aplicativo da equipe (correção de pedidos), com os PLUs que a Geração usaria para cada item
+- **Atualização automática** (`atualizador.py`): ao abrir, olha uma pasta compartilhada (`PASTA_ATUALIZACAO`) e, se houver versão nova, copia e reabre
 
 ---
 
@@ -28,6 +44,7 @@ Lançar uma requisição a partir de uma nota é trabalhoso e cheio de detalhes 
 
 **2. Monta as linhas**
 - Distribui frete, ST, IPI, seguro e descontos proporcionalmente entre os itens, fechando no valor total da nota
+- No texto vindo do OCR, os itens e totais são remontados pela posição das palavras na página; total cortado pelo OCR é refeito por quantidade × unitário
 - Quando valor ÷ quantidade não dá um preço exato em centavos, lança 1 unidade com o valor total da linha, para o total no Coupa não sair com diferença
 - Descobre a loja pelo CNPJ do destinatário e busca o centro de custo numa planilha de regiões (com cache, porque o arquivo é grande)
 - Valida tudo antes de abrir o Coupa: PLU, quantidade, valor, CNPJ e centro de custo de cada linha
@@ -86,16 +103,18 @@ copy perfis.example.json perfis.json      # opcional: perfis de cabeçalho
 | `CNPJ_RAIZ_EMPRESA` | Raiz do CNPJ da própria empresa, para nunca ser confundida com o fornecedor |
 | `CC_EXIGIDO` | Centro de custo que o PLU precisa ter liberado (opcional) |
 | `PLU_GENERICO` | PLU coringa oferecido por último (opcional) |
+| `PASTA_ATUALIZACAO` | Pasta compartilhada de onde o aplicativo puxa as atualizações (opcional) |
 
 As abas `De-Para`, `Confiáveis` e `Bloqueados` são criadas pelo próprio script. Ajustes de comportamento (quantas sugestões mostrar, verificar ou não no Coupa, teclas de pausa) ficam nas constantes do topo do `main.py`, todas comentadas.
 
 ## Uso
 
 ```bash
-python main.py
+python app_pedidos.py      # aplicativo
+python main.py             # ou pelo terminal
 ```
 
-O script pergunta a entrada (planilha ou nota) e o perfil do cabeçalho. Para a nota, cole o caminho do `.xml` ou `.pdf`, ou copie o texto do PDF e aperte Enter. Na primeira vez, faça o login no Coupa na janela do Edge que abrir; a sessão fica salva. O script **não lê, guarda nem digita senha**.
+Pelo terminal, o script pergunta a entrada (planilha ou nota) e o perfil do cabeçalho. Para a nota, cole o caminho do `.xml` ou `.pdf`, ou copie o texto do PDF e aperte Enter. Na primeira vez, faça o login no Coupa na janela do Edge que abrir; a sessão fica salva. O script **não lê, guarda nem digita senha**.
 
 ---
 
@@ -109,7 +128,13 @@ O script pergunta a entrada (planilha ou nota) e o perfil do cabeçalho. Para a 
 ## Estrutura
 
 ```
+├── app_pedidos.py        # aplicativo (interface)
 ├── main.py               # leitura da nota, escolha de PLU, lançamento e conferência no Coupa
+├── trava_coupa.py        # evita dois aplicativos no Coupa ao mesmo tempo
+├── ler_nfe_cli.py        # leitor de NF-e por linha de comando
+├── ler_nfse_cli.py       # leitor de NFS-e por linha de comando
+├── atualizador.py        # atualização pela pasta compartilhada
+├── testes/               # testes da leitura (python -m pytest testes -q)
 ├── requirements.txt
 ├── .env.example          # modelo de configuração
 ├── perfis.example.json   # modelo de perfil de cabeçalho
