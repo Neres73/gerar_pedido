@@ -4,6 +4,22 @@ Aplicativo (interface em CustomTkinter) e script em Python + Playwright que lan�
 
 Uso no meu trabalho, no back-office de Manutenção, e a equipe usa pelo aplicativo. Nas minhas medições, o lançamento manual leva 3 vezes o tempo da automação.
 
+<p align="center">
+  <img src="docs/tela_inicial.png" width="520" alt="Tela inicial: nota fiscal, cabeçalho e o botão Lançar requisição">
+</p>
+<p align="center"><sub>Tela com dados fictícios</sub></p>
+
+---
+
+## Evolução
+
+| Versão | Como era usado |
+|---|---|
+| 1. Script | `python main.py` no terminal: perguntas e respostas digitadas, uma requisição por vez |
+| 2. Aplicativo | Dois passos (entrada e perfil) e um botão; as perguntas do terminal viraram janelas; instalador e atualização automática |
+
+O `main.py` continua funcionando sozinho pelo terminal; o aplicativo (`app_pedidos.py`) usa ele como motor.
+
 ---
 
 ## Aplicativo
